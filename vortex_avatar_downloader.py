@@ -4,6 +4,7 @@ import tempfile
 
 import bpy
 import requests
+from mathutils import Matrix, Vector
 
 from . import constants
 
@@ -270,6 +271,214 @@ def spawn_user(user_id=95964):
             accessory.matrix_world = world_matrix
     armature.name = "VORTEX_USER_" + str(user_id)
     return armature, body
+
+
+def ensure_object_mode():
+    active = bpy.context.view_layer.objects.active
+    if active is not None and active.mode != "OBJECT":
+        bpy.ops.object.mode_set(mode="OBJECT")
+
+
+def select_only(obj):
+    bpy.ops.object.select_all(action="DESELECT")
+    obj.select_set(True)
+    bpy.context.view_layer.objects.active = obj
+
+
+def is_avatar_armature(obj):
+    if obj is None or obj.type != "ARMATURE":
+        return False
+    bones = obj.data.bones
+    return constants.HEAD_BONE_NAME in bones and constants.TORSO_BONE_NAME in bones
+
+
+def avatar_armature_of(obj, predicate=is_avatar_armature):
+    if predicate(obj):
+        return obj
+    if obj is not None and predicate(obj.parent):
+        return obj.parent
+    return None
+
+
+def find_avatar_armature(context, predicate=is_avatar_armature):
+    for obj in (context.view_layer.objects.active, *context.selected_objects):
+        armature = avatar_armature_of(obj, predicate)
+        if armature is not None:
+            return armature
+    armatures = sorted(
+        (obj for obj in context.scene.objects if predicate(obj)),
+        key=lambda obj: (not obj.name.startswith(constants.AVATAR_ARMATURE_PREFIX), obj.name),
+    )
+    if not armatures:
+        raise RuntimeError("No matching avatar armature found in the scene")
+    return armatures[0]
+
+
+def accessory_bone_name(accessory_type):
+    accessory_type = str(accessory_type).lower()
+    if accessory_type in constants.HEAD_ACCESSORY_TYPES:
+        return constants.HEAD_BONE_NAME
+    if any(keyword in accessory_type for keyword in constants.TORSO_ACCESSORY_KEYWORDS):
+        return constants.TORSO_BONE_NAME
+    return constants.HEAD_BONE_NAME
+
+
+def attach_to_bone(obj, armature, bone_name, avatar_space_matrix):
+    if bone_name not in armature.data.bones:
+        raise RuntimeError("Bone not found: " + bone_name)
+    obj.parent = armature
+    obj.parent_type = "BONE"
+    obj.parent_bone = bone_name
+    obj.matrix_parent_inverse = Matrix.Identity(4)
+    bpy.context.view_layer.update()
+    obj.matrix_world = armature.matrix_world @ avatar_space_matrix
+
+
+def load_catalog_accessory(asset_id):
+    ensure_object_mode()
+    armature = find_avatar_armature(bpy.context)
+    accessory = load_accessory_meshes([asset_id]).get(asset_id)
+    if accessory is None:
+        raise RuntimeError("Accessory not found: " + str(asset_id))
+    bone_name = accessory_bone_name(accessory["accessory_type"])
+    attach_to_bone(accessory, armature, bone_name, accessory.matrix_world.copy())
+    select_only(accessory)
+    return accessory, bone_name
+
+
+def import_model_file(filepath):
+    extension = os.path.splitext(filepath)[1].lower()
+    existing_objects = set(bpy.data.objects)
+    if extension in (".glb", ".gltf"):
+        bpy.ops.import_scene.gltf(filepath=filepath)
+    elif extension == ".obj":
+        if hasattr(bpy.ops.wm, "obj_import"):
+            bpy.ops.wm.obj_import(filepath=filepath)
+        else:
+            bpy.ops.import_scene.obj(filepath=filepath)
+    elif extension == ".fbx":
+        bpy.ops.import_scene.fbx(filepath=filepath)
+    else:
+        raise RuntimeError("Unsupported file type: " + extension)
+    return [obj for obj in bpy.data.objects if obj not in existing_objects]
+
+
+def build_model_root(imported_objects, name):
+    discarded = [obj for obj in imported_objects if obj.type in {"CAMERA", "LIGHT"}]
+    kept = [obj for obj in imported_objects if obj not in discarded]
+    for obj in discarded:
+        bpy.data.objects.remove(obj, do_unlink=True)
+    meshes = [obj for obj in kept if obj.type == "MESH"]
+    if not meshes:
+        raise RuntimeError("The file contains no mesh")
+    roots = [obj for obj in kept if obj.parent not in kept]
+    if len(roots) == 1:
+        return roots[0], meshes
+    root = bpy.data.objects.new("VORTEX_ACCESSORY_" + name, None)
+    bpy.context.collection.objects.link(root)
+    for obj in roots:
+        obj.parent = root
+    return root, meshes
+
+
+def world_bounds(meshes):
+    corners = [obj.matrix_world @ Vector(corner) for obj in meshes for corner in obj.bound_box]
+    xs, ys, zs = zip(*corners)
+    return Vector((min(xs), min(ys), min(zs))), Vector((max(xs), max(ys), max(zs)))
+
+
+def head_anchor(armature):
+    bone = armature.data.bones[constants.HEAD_BONE_NAME]
+    to_avatar_space = armature.matrix_world.inverted()
+    points = []
+    for child in armature.children_recursive:
+        if child.type != "MESH":
+            continue
+        group = child.vertex_groups.get(constants.HEAD_BONE_NAME)
+        if group is None:
+            continue
+        matrix = to_avatar_space @ child.matrix_world
+        for vertex in child.data.vertices:
+            if any(item.group == group.index and item.weight > 0.5 for item in vertex.groups):
+                points.append(matrix @ vertex.co)
+    if not points:
+        head = Vector(bone.head_local)
+        return Vector((head.x, head.y, head.z + bone.length)), bone.length
+    xs, ys, zs = zip(*points)
+    top = Vector(((min(xs) + max(xs)) / 2, (min(ys) + max(ys)) / 2, max(zs)))
+    return top, max(max(xs) - min(xs), max(ys) - min(ys))
+
+
+def fit_to_head(root, meshes, armature):
+    bpy.context.view_layer.update()
+    top, head_width = head_anchor(armature)
+    low, high = world_bounds(meshes)
+    width = max(high.x - low.x, high.y - low.y, 1e-6)
+    ratio = width / head_width
+    if not constants.CUSTOM_ACCESSORY_MIN_HEAD_RATIO <= ratio <= constants.CUSTOM_ACCESSORY_MAX_HEAD_RATIO:
+        factor = constants.CUSTOM_ACCESSORY_TARGET_HEAD_RATIO * head_width / width
+        root.matrix_world = Matrix.Scale(factor, 4) @ root.matrix_world
+        bpy.context.view_layer.update()
+        low, high = world_bounds(meshes)
+    bottom_center = Vector(((low.x + high.x) / 2, (low.y + high.y) / 2, low.z))
+    return Matrix.Translation(top - bottom_center) @ root.matrix_world
+
+
+def load_custom_accessory(filepath):
+    ensure_object_mode()
+    armature = find_avatar_armature(bpy.context)
+    imported_objects = import_model_file(filepath)
+    name = os.path.splitext(os.path.basename(filepath))[0]
+    root, meshes = build_model_root(imported_objects, name)
+    avatar_space_matrix = fit_to_head(root, meshes, armature)
+    attach_to_bone(root, armature, constants.HEAD_BONE_NAME, avatar_space_matrix)
+    root["accessory_type"] = "custom"
+    select_only(root)
+    return root
+
+
+def find_body_mesh(armature):
+    slot_names = {identifier for identifier, _, _ in constants.TEXTURE_SLOT_ITEMS}
+    for child in armature.children:
+        if child.type != "MESH":
+            continue
+        for material_slot in child.material_slots:
+            material = material_slot.material
+            if material is None or not material.use_nodes:
+                continue
+            if any(node.label in slot_names for node in material.node_tree.nodes):
+                return child
+    return None
+
+
+def has_body_mesh(obj):
+    return obj is not None and obj.type == "ARMATURE" and find_body_mesh(obj) is not None
+
+
+def find_avatar_body(context):
+    return find_body_mesh(find_avatar_armature(context, has_body_mesh))
+
+
+def apply_texture(body, slot_name, image):
+    if set_material_texture(body, slot_name, image) == 0:
+        raise RuntimeError("No " + slot_name + " node found on " + body.name)
+
+
+def load_catalog_texture(texture_id, slot_name):
+    body = find_avatar_body(bpy.context)
+    image = load_clothing_images([texture_id]).get(texture_id)
+    if image is None:
+        raise RuntimeError("Texture not found: " + str(texture_id))
+    apply_texture(body, slot_name, image)
+    return body
+
+
+def load_custom_texture(filepath, slot_name):
+    body = find_avatar_body(bpy.context)
+    image = bpy.data.images.load(filepath, check_existing=True)
+    image.pack()
+    apply_texture(body, slot_name, image)
+    return body
 
 
 if __name__ == "__main__":
