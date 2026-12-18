@@ -1,20 +1,20 @@
 schema_version = "1.0.0"
 
 id = "blender_playvortexio_loader"
-version = "0.0.1"
+version = "0.0.2"
 name = "Vortex Loader"
 tagline = "Vortex place import-export and avatar downloader"
 maintainer = "barbq"
 type = "add-on"
 
-blender_version_min = "5.2.0"
+blender_version_min = "3.6.0"
 
 license = ["SPDX:MIT"]
 copyright = ["2026 barbq"]
 
 website = "https://playvortex.io"
 
-tags = ["Object","Game Engine","Development","Animation","Import-Export","Pipeline","Scene"]
+tags = ["Object", "Game Engine", "Development", "Animation", "Import-Export", "Pipeline", "Scene"]
 
 [permissions]
 network = "Download playvortex.io avatar cosmetics"

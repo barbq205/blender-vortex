@@ -1,248 +1,204 @@
-
-import bpy
 import json
 import os
 import traceback
+import zipfile
 
-from mathutils import Vector, Quaternion, Matrix
-
-
-# ------------------------------------------------------------------------
-# Template material configuration
-# ------------------------------------------------------------------------
+import bmesh
+import bpy
+from mathutils import Matrix, Quaternion, Vector
 
 from . import constants
 
 
-def get_material(name):
-    """
-    Get a material by name.
-
-    1. Return it if it already exists in the current .blend.
-    2. Otherwise append it from the template .blend.
-    3. If the template doesn't contain it, create a fallback material.
-    """
-
-    name = "Vortex" + name
-
-    # ------------------------------------------------------------
-    # Already exists in the current file
-    # ------------------------------------------------------------
-
-    material = bpy.data.materials.get(name)
-
-    if material is not None:
-        return material
-
-    # ------------------------------------------------------------
-    # Try to append from template blend
-    # ------------------------------------------------------------
-
-    template_path = constants.TEMPLATE_BLEND
-
-    if os.path.isfile(template_path):
-        with bpy.data.libraries.load(template_path, link=False) as (data_from, data_to):
-            if name in data_from.materials:
-                data_to.materials = [name]
-
-        material = bpy.data.materials.get(name)
-
-        if material is not None:
-            return material
-
-    # ------------------------------------------------------------
-    # Fallback material
-    # ------------------------------------------------------------
-
-    material = bpy.data.materials.new(name=name)
-
-    # Use a Principled BSDF so the fallback works normally in
-    # Blender's material/renderer pipeline.
-    material.use_nodes = True
-
-    nodes = material.node_tree.nodes
-    principled = nodes.get("Principled BSDF")
-
-    if principled is not None:
-        # Neutral fallback appearance.
-        principled.inputs["Base Color"].default_value = (
-            0.8,
-            0.8,
-            0.8,
-            1.0,
-        )
-
-        principled.inputs["Roughness"].default_value = 0.5
-
-    return material
-
-
-# ------------------------------------------------------------------------
-# Coordinate conversion
-# ------------------------------------------------------------------------
-
-
-# Source coordinate system:
-#
-#       Y = UP
-#       X = RIGHT
-#       Z = FORWARD
-#
-# Blender:
-#
-#       Z = UP
-#       X = RIGHT
-#       -Y = FORWARD
-#
-# Therefore:
-#
-#       Blender X = Source X
-#       Blender Y = -Source Z
-#       Blender Z = Source Y
-#
-# This is a +90 degree rotation around X.
 SOURCE_TO_BLENDER = Matrix((
-    (1.0,  0.0, 0.0),
-    (0.0,  0.0, -1.0),
-    (0.0,  1.0, 0.0),
+    (1.0, 0.0, 0.0),
+    (0.0, 0.0, -1.0),
+    (0.0, 1.0, 0.0),
 ))
 
 
 def convert_position(value):
-    source = Vector((
-        value["x"],
-        value["y"],
-        value["z"],
-    ))
-
-    return SOURCE_TO_BLENDER @ source
+    return SOURCE_TO_BLENDER @ Vector((value["x"], value["y"], value["z"]))
 
 
 def convert_scale(value):
-    """
-    Dimensions need the same axis conversion, but dimensions
-    are unsigned, so there is no sign on the axes.
-    """
-
-    return Vector((
-        value["x"],
-        value["z"],
-        value["y"],
-    ))
+    return Vector((value["x"], value["z"], value["y"]))
 
 
 def convert_rotation(value):
-    """
-    Convert the source Y-up quaternion into Blender's Z-up
-    coordinate system.
-
-    Source JSON quaternion is:
-        x, y, z, w
-
-    Blender Quaternion constructor is:
-        w, x, y, z
-    """
-
-    source_quat = Quaternion((
-        value["w"],
-        value["x"],
-        value["y"],
-        value["z"],
-    ))
-
-    basis_rotation = SOURCE_TO_BLENDER.to_4x4().to_quaternion()
-
-    return (
-        basis_rotation
-        @ source_quat
-        @ basis_rotation.inverted()
-    )
+    source_quat = Quaternion((value["w"], value["x"], value["y"], value["z"]))
+    basis = SOURCE_TO_BLENDER.to_4x4().to_quaternion()
+    return basis @ source_quat @ basis.inverted()
 
 
-# ------------------------------------------------------------------------
-# Custom properties
-# ------------------------------------------------------------------------
+def get_input(principled, names):
+    for name in names:
+        if name in principled.inputs:
+            return principled.inputs[name]
+    return None
 
-def set_custom_property(obj, name, value):
-    """
-    Store JSON data as a Blender custom property.
 
-    Blender ID properties support primitive values, arrays and nested
-    dictionaries in most modern Blender versions. For values that
-    cannot be represented directly, fall back to JSON text.
-    """
-
-    if value is None:
-        # Blender versions differ in their handling of None in ID props.
-        # Store it as an explicit null marker.
-        obj[name] = None
+def setup_orm_material(material):
+    if not material or not material.use_nodes:
+        return
+    nodes = material.node_tree.nodes
+    links = material.node_tree.links
+    principled = nodes.get("Principled BSDF")
+    if principled is None:
+        principled = next(
+            (node for node in nodes if node.type == "BSDF_PRINCIPLED"),
+            None,
+        )
+    if principled is None:
         return
 
+    base_node = None
+    orm_node = None
+    for node in nodes:
+        if node.type != "TEX_IMAGE":
+            continue
+        label = (node.label or "").lower()
+        name = (node.name or "").lower()
+        image_name = (node.image.name if node.image else "").lower()
+        text = " ".join((label, name, image_name))
+        if "orm" in text:
+            orm_node = node
+        if "base" in text or "albedo" in text or "diffuse" in text:
+            base_node = node
+
+    if orm_node is None:
+        return
+    if hasattr(orm_node, "image") and orm_node.image:
+        orm_node.image.colorspace_settings.name = "Non-Color"
+
+    separate = nodes.get("Vortex ORM Separate")
+    multiply = nodes.get("Vortex ORM AO Multiply")
+    if separate is None:
+        separate_type = "ShaderNodeSeparateColor" if hasattr(bpy.types, "ShaderNodeSeparateColor") else "ShaderNodeSeparateRGB"
+        separate = nodes.new(separate_type)
+        separate.name = "Vortex ORM Separate"
+        separate.label = "ORM Separate RGB"
+    if multiply is None:
+        multiply = nodes.new("ShaderNodeMixRGB")
+        multiply.name = "Vortex ORM AO Multiply"
+        multiply.label = "Multiply AO"
+        multiply.blend_type = "MULTIPLY"
+        multiply.inputs[0].default_value = 1.0
+
+    separate_input = separate.inputs.get("Image")
+    if separate_input is None:
+        separate_input = next(iter(separate.inputs), None)
+    if separate_input:
+        links.new(orm_node.outputs["Color"], separate_input)
+    if base_node:
+        links.new(base_node.outputs["Color"], multiply.inputs[1])
+    if "R" in separate.outputs:
+        red_output = separate.outputs["R"]
+        green_output = separate.outputs["G"]
+        blue_output = separate.outputs["B"]
+    else:
+        red_output = separate.outputs["Red"]
+        green_output = separate.outputs["Green"]
+        blue_output = separate.outputs["Blue"]
+    links.new(red_output, multiply.inputs[2])
+
+    base_input = get_input(principled, ("Base Color",))
+    roughness_input = get_input(principled, ("Roughness",))
+    metallic_input = get_input(principled, ("Metallic",))
+    if base_input:
+        links.new(multiply.outputs["Color"], base_input)
+    if roughness_input:
+        links.new(green_output, roughness_input)
+    if metallic_input:
+        links.new(blue_output, metallic_input)
+
+
+def get_material(name):
+    name = "Vortex" + name
+    material = bpy.data.materials.get(name)
+    if material:
+        setup_orm_material(material)
+        return material
+
+    template_path = constants.TEMPLATE_BLEND
+    if os.path.isfile(template_path):
+        try:
+            with bpy.data.libraries.load(template_path, link=False) as (data_from, data_to):
+                if name in data_from.materials:
+                    data_to.materials = [name]
+        except OSError:
+            pass
+        material = bpy.data.materials.get(name)
+        if material:
+            setup_orm_material(material)
+            return material
+
+    material = bpy.data.materials.new(name=name)
+    material.use_nodes = True
+    nodes = material.node_tree.nodes
+    principled = nodes.get("Principled BSDF")
+    if principled:
+        principled.inputs["Base Color"].default_value = (0.8, 0.8, 0.8, 1.0)
+        principled.inputs["Roughness"].default_value = 0.5
+    return material
+
+
+def set_custom_property(obj, name, value):
+    if value is None:
+        obj[name] = None
+        return
     try:
         obj[name] = value
     except (TypeError, ValueError):
-        # Lists/dictionaries/etc. that cannot be represented directly.
         obj[name] = json.dumps(value)
 
 
-# ------------------------------------------------------------------------
-# Part creation
-# ------------------------------------------------------------------------
+def add_cube_uv(mesh, dimensions):
+    uv_layer = mesh.uv_layers.get("UVMap")
+    if uv_layer is None:
+        uv_layer = mesh.uv_layers.new(name="UVMap")
 
-def create_part(part, collection=None):
-    """
-    Create one cube from a JSON part definition.
-    """
+    uv_values = []
+    sx, sy, sz = dimensions
+    for polygon in mesh.polygons:
+        normal = polygon.normal
+        for loop_index in polygon.loop_indices:
+            vertex = mesh.vertices[mesh.loops[loop_index].vertex_index].co
+            if abs(normal.x) > 0.5:
+                uv = ((vertex.y / sy) + 0.5, (vertex.z / sz) + 0.5)
+            elif abs(normal.y) > 0.5:
+                uv = ((vertex.x / sx) + 0.5, (vertex.z / sz) + 0.5)
+            else:
+                uv = ((vertex.x / sx) + 0.5, (vertex.y / sy) + 0.5)
+            uv_values.extend(uv)
 
+    uv_layer.data.foreach_set("uv", uv_values)
+
+
+def create_part(part, collection=None, groups=None):
     name = part.get("name", "Part")
+    dimensions = convert_scale(part["scale"])
 
-    # ------------------------------------------------------------
-    # Create cube
-    # ------------------------------------------------------------
+    mesh = bpy.data.meshes.new(name + " Mesh")
+    bm = bmesh.new()
+    bmesh.ops.create_cube(bm, size=1.0)
+    for vertex in bm.verts:
+        vertex.co.x *= dimensions.x
+        vertex.co.y *= dimensions.y
+        vertex.co.z *= dimensions.z
+    bm.to_mesh(mesh)
+    bm.free()
+    mesh.update()
+    add_cube_uv(mesh, dimensions)
 
-    bpy.ops.mesh.primitive_cube_add(
-        size=1.0,
-        location=(0.0, 0.0, 0.0),
-    )
-
-    obj = bpy.context.object
-    obj.name = name
-
-    if collection is not None:
-        # Move object into requested collection.
-        for old_collection in list(obj.users_collection):
-            old_collection.objects.unlink(obj)
-
-        collection.objects.link(obj)
-
-    # ------------------------------------------------------------
-    # Transform
-    # ------------------------------------------------------------
-
+    obj = bpy.data.objects.new(name, mesh)
+    collection.objects.link(obj)
     obj.location = convert_position(part["position"])
     obj.rotation_mode = "QUATERNION"
     obj.rotation_quaternion = convert_rotation(part["rotation"])
 
-    # The JSON "scale" represents dimensions.
-    obj.dimensions = convert_scale(part["scale"])
-
-    # Apply scale so the mesh itself has the requested dimensions.
-    bpy.context.view_layer.objects.active = obj
-    obj.select_set(True)
-
-    bpy.ops.object.transform_apply(
-        location=False,
-        rotation=False,
-        scale=True,
-    )
-
-    # ------------------------------------------------------------
-    # Color
-    # ------------------------------------------------------------
-
     color = part.get("color")
     rgba = (1.0, 1.0, 1.0, 1.0)
-
     if color:
         rgba = (
             float(color["r"]),
@@ -250,60 +206,25 @@ def create_part(part, collection=None):
             float(color["b"]),
             float(color["a"]),
         )
-
-    # Blender object viewport/display color.
     obj.color = rgba
-
-    # Also preserve the original JSON color.
     obj["object_color"] = rgba
-
     ui = obj.id_properties_ui("object_color")
-    ui.update(
-        subtype="COLOR",
-        min=0.0,
-        max=1.0,
-    )
-
-    # ------------------------------------------------------------
-    # Material
-    # ------------------------------------------------------------
+    ui.update(subtype="COLOR", min=0.0, max=1.0)
 
     material_name = part.get("material")
-
     if material_name:
-        material = get_material(material_name)
-
-        # Replace existing materials with the prepared material.
-        obj.data.materials.clear()
-        obj.data.materials.append(material)
-
-    # ------------------------------------------------------------
-    # UV cube projection
-    # ------------------------------------------------------------
-
-    bpy.ops.object.mode_set(mode="EDIT")
-
-    bpy.ops.mesh.select_all(action="SELECT")
-
-    bpy.ops.uv.cube_project(
-        cube_size=1.0,
-        correct_aspect=True,
-        clip_to_bounds=False,
-        scale_to_bounds=False,
-    )
-
-    bpy.ops.object.mode_set(mode="OBJECT")
-
-    # ------------------------------------------------------------
-    # Shadow visibility
-    # ------------------------------------------------------------
+        obj.data.materials.append(get_material(material_name))
 
     if "cast_shadow" in part:
         obj.visible_shadow = bool(part["cast_shadow"])
 
-    # ------------------------------------------------------------
-    # Additional JSON data as custom properties
-    # ------------------------------------------------------------
+    group_name = part.get("group")
+    if group_name and groups:
+        group_obj = groups.get(str(group_name))
+        if group_obj:
+            world_matrix = obj.matrix_world.copy()
+            obj.parent = group_obj
+            obj.matrix_world = world_matrix
 
     custom_properties = (
         "group",
@@ -312,187 +233,130 @@ def create_part(part, collection=None):
         "spawn_location",
         "baseplate",
         "custom_appearence",
+        "custom_appearance",
         "truss",
         "textures",
         "point_light",
         "spot_light",
     )
-
     for property_name in custom_properties:
         if property_name in part:
-            set_custom_property(
-                obj,
-                property_name,
-                part[property_name],
-            )
-
+            set_custom_property(obj, property_name, part[property_name])
     return obj
 
 
-# ------------------------------------------------------------------------
-# Lighting
-# ------------------------------------------------------------------------
-
 def create_sun(lighting, collection=None):
-    """
-    Create the imported directional/sun light.
-    """
-
-    bpy.ops.object.light_add(
-        type="SUN",
-        location=(0.0, 0.0, 0.0),
-    )
-
-    sun = bpy.context.object
-    sun.name = "Imported Sun"
-
-    if collection is not None:
-        for old_collection in list(sun.users_collection):
-            old_collection.objects.unlink(sun)
-
-        collection.objects.link(sun)
-
-    light = sun.data
-
-    # ------------------------------------------------------------
-    # Color
-    # ------------------------------------------------------------
-
+    light = bpy.data.lights.new("Imported Sun", "SUN")
+    sun = bpy.data.objects.new("Imported Sun", light)
+    collection.objects.link(sun)
     sun_color = lighting.get("sun_color")
-
     if sun_color:
-        light.color = (
-            sun_color["r"],
-            sun_color["g"],
-            sun_color["b"],
-        )
-
-    # ------------------------------------------------------------
-    # Energy
-    # ------------------------------------------------------------
-
-    #
-    # JSON:
-    #
-    #     sun_illuminance = 8000
-    #
-    # Blender:
-    #
-    #     energy = 8
-    #
+        light.color = (sun_color["r"], sun_color["g"], sun_color["b"])
     light.energy = lighting.get("sun_illuminance", 0.0) / 1000.0
-
-    # ------------------------------------------------------------
-    # Shadow maps
-    # ------------------------------------------------------------
-
-    light.use_shadow = bool(
-        lighting.get("sun_shadow_maps_enabled", True)
-    )
-
-    # ------------------------------------------------------------
-    # Rotation
-    # ------------------------------------------------------------
-
+    light.use_shadow = bool(lighting.get("sun_shadow_maps_enabled", True))
     sun_rotation = lighting.get("sun_rotation")
-
     if sun_rotation:
         sun.rotation_mode = "QUATERNION"
         sun.rotation_quaternion = convert_rotation(sun_rotation)
-
-    # ------------------------------------------------------------
-    # Marker
-    # ------------------------------------------------------------
-
     sun["vortex_main_sun"] = True
-
     return sun
 
 
-# ------------------------------------------------------------------------
-# Import JSON
-# ------------------------------------------------------------------------
+def group_world_transform(group):
+    obj = bpy.data.objects.new(str(group.get("name", group.get("id", "Group"))), None)
+    obj.empty_display_type = "PLAIN_AXES"
+    obj.location = convert_position(
+        group.get("position", {"x": 0, "y": 0, "z": 0})
+    )
+    if "rotation" in group:
+        obj.rotation_mode = "QUATERNION"
+        obj.rotation_quaternion = convert_rotation(group["rotation"])
+    if "scale" in group:
+        obj.scale = convert_scale(group["scale"])
+    return obj
+
+
+def create_groups(groups, collection):
+    result = {}
+    pending = list(groups)
+    while pending:
+        progress = False
+        for group in list(pending):
+            group_id = str(group.get("id", group.get("name", "")))
+            parent_id = group.get("parent")
+            if parent_id is not None:
+                parent_id = str(parent_id)
+                if parent_id not in result:
+                    continue
+            obj = group_world_transform(group)
+            collection.objects.link(obj)
+            if parent_id is not None:
+                world_matrix = obj.matrix_world.copy()
+                obj.parent = result[parent_id]
+                obj.matrix_world = world_matrix
+            obj.name = str(group.get("name", group_id or "Group"))
+            obj["vortex_group_id"] = group_id
+            set_custom_property(obj, "group", group)
+            if group_id:
+                result[group_id] = obj
+            result[obj.name] = obj
+            pending.remove(group)
+            progress = True
+        if not progress:
+            break
+    return result
+
+
+def read_vortex_json(filepath):
+    if not zipfile.is_zipfile(filepath):
+        with open(filepath, "r", encoding="utf-8") as file:
+            return json.load(file)
+    with zipfile.ZipFile(filepath, "r") as archive:
+        names = [name for name in archive.namelist() if name.lower().endswith(".json")]
+        preferred = [name for name in names if os.path.basename(name).lower() in (
+            "scene.json", "project.json", "place.json", "data.json"
+        )]
+        name = preferred[0] if preferred else (names[0] if names else None)
+        if name is None:
+            raise ValueError("VRTX archive contains no JSON file")
+        return json.loads(archive.read(name).decode("utf-8"))
+
 
 def import_json(filepath):
-    """
-    Import the complete JSON scene.
-    """
-
-    with open(filepath, "r", encoding="utf-8") as file:
-        data = json.load(file)
-
-    # ------------------------------------------------------------
-    # Create import collection
-    # ------------------------------------------------------------
-
+    data = read_vortex_json(filepath)
     collection_name = "Imported Vortex Project"
-
     collection = bpy.data.collections.get(collection_name)
-
     if collection is None:
         collection = bpy.data.collections.new(collection_name)
         bpy.context.scene.collection.children.link(collection)
 
-    # ------------------------------------------------------------
-    # Parts
-    # ------------------------------------------------------------
-
+    groups = create_groups(data.get("groups", []), collection)
     parts = data.get("parts", [])
-
     for part in parts:
-        create_part(
-            part,
-            collection=collection,
-        )
-
-    # ------------------------------------------------------------
-    # Lighting
-    # ------------------------------------------------------------
-
+        create_part(part, collection=collection, groups=groups)
     lighting = data.get("lighting")
-
     if lighting:
-        create_sun(
-            lighting,
-            collection=collection,
-        )
-
+        create_sun(lighting, collection)
     return len(parts)
 
 
-# ------------------------------------------------------------------------
-# Blender operator
-# ------------------------------------------------------------------------
-
 class IMPORT_OT_vortex_json(bpy.types.Operator):
     bl_idname = "import_scene.vortex_json"
-    bl_label = "Import Vortex JSON"
-    bl_description = "Import Vortex place project JSON file"
+    bl_label = "Import Vortex Place"
+    bl_description = "Import a Vortex place JSON or VRTX file"
     bl_options = {"REGISTER", "UNDO"}
 
-    filepath: bpy.props.StringProperty(
-        name="JSON File",
-        subtype="FILE_PATH",
-    )
-
-    filter_glob: bpy.props.StringProperty(
-        default="*.json",
-        options={"HIDDEN"},
-    )
+    filepath: bpy.props.StringProperty(name="File", subtype="FILE_PATH")
+    filter_glob: bpy.props.StringProperty(default="*.json;*.vrtx", options={"HIDDEN"})
 
     def execute(self, context):
         try:
             count = import_json(self.filepath)
         except Exception as error:
-            print(f"Import failed: {traceback.print_exc()}")
-            self.report({"ERROR"}, f"Import failed: {error}")
+            traceback.print_exc()
+            self.report({"ERROR"}, "Import failed: " + str(error))
             return {"CANCELLED"}
-
-        self.report(
-            {"INFO"},
-            f"Imported {count} parts",
-        )
-
+        self.report({"INFO"}, "Imported " + str(count) + " parts")
         return {"FINISHED"}
 
     def invoke(self, context, event):
@@ -500,55 +364,12 @@ class IMPORT_OT_vortex_json(bpy.types.Operator):
         return {"RUNNING_MODAL"}
 
 
-# ------------------------------------------------------------------------
-# Menu
-# ------------------------------------------------------------------------
-
 def menu_func_import(self, context):
     self.layout.operator(
         IMPORT_OT_vortex_json.bl_idname,
-        text="Vortex Place JSON (.json)",
+        text="Vortex Place (.json, .vrtx)",
     )
 
 
-# ------------------------------------------------------------------------
-# Registration
-# ------------------------------------------------------------------------
-
-classes = (
-    IMPORT_OT_vortex_json,
-)
 
 
-def register():
-    for cls in classes:
-        try:
-            bpy.utils.register_class(cls)
-        except Exception as e:
-            pass
-
-    try:
-        bpy.types.TOPBAR_MT_file_import.append(
-            menu_func_import
-        )
-    finally:
-        pass
-
-
-def unregister():
-    try:
-        bpy.types.TOPBAR_MT_file_import.remove(
-            menu_func_import
-        )
-    finally:
-        pass
-
-    for cls in reversed(classes):
-        try:
-            bpy.utils.unregister_class(cls)
-        except Exception as e:
-            pass
-
-
-if __name__ == "__main__":
-    register()

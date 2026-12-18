@@ -76,10 +76,6 @@ def unregister():
             print(f"Error unregistering module {module.__name__}: {e}")
 
 
-# ------------------------------------------------------------------------
-# Import modules
-# ------------------------------------------------------------------------
-
 def get_all_submodules(directory):
     return list(
         iter_submodules(
@@ -110,9 +106,6 @@ def iter_submodule_names(path, root=""):
         else:
             yield root + module_name
 
-
-# Find classes to register
-#################################################
 
 def get_ordered_classes_to_register(modules):
     return toposort(get_register_deps_dict(modules))
@@ -194,9 +187,6 @@ def get_register_base_types():
         "Gizmo", "GizmoGroup",
     ])
 
-
-# Find order to register to solve dependencies
-#################################################
 
 def toposort(deps_dict):
     sorted_list = []

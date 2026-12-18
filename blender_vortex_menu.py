@@ -1,13 +1,9 @@
-
 import bpy
-import traceback
 
 from .vortex_avatar_downloader import spawn_user
+from .import_json import IMPORT_OT_vortex_json
+from .export_json import EXPORT_OT_vortex_json
 
-
-# ---------------------------------------------------------------------------
-# Operator
-# ---------------------------------------------------------------------------
 
 class VORTEXLOADER_OT_load_user_avatar(bpy.types.Operator):
     bl_idname = "vortex_loader.load_user_avatar"
@@ -16,23 +12,14 @@ class VORTEXLOADER_OT_load_user_avatar(bpy.types.Operator):
 
     def execute(self, context):
         user_id = context.scene.vortex_user_id
-
         try:
             spawn_user(user_id)
         except Exception as error:
-            msg = f"Failed to load avatar: {traceback.print_exc()}"
-            print(msg)
-            self.report({"ERROR"}, msg)
+            self.report({"ERROR"}, "Failed to load avatar: " + str(error))
             return {"CANCELLED"}
-
-        self.report({"INFO"}, f"Loaded avatar for User ID {user_id}")
-
+        self.report({"INFO"}, "Loaded avatar for User ID " + str(user_id))
         return {"FINISHED"}
 
-
-# ---------------------------------------------------------------------------
-# Avatar Downloader Panel
-# ---------------------------------------------------------------------------
 
 class VORTEXLOADER_PT_avatar_downloader(bpy.types.Panel):
     bl_idname = "VORTEXLOADER_PT_avatar_downloader"
@@ -43,13 +30,7 @@ class VORTEXLOADER_PT_avatar_downloader(bpy.types.Panel):
 
     def draw(self, context):
         layout = self.layout
-
-        layout.prop(
-            context.scene,
-            "vortex_user_id",
-            text="User Id",
-        )
-
+        layout.prop(context.scene, "vortex_user_id", text="User ID")
         layout.operator(
             VORTEXLOADER_OT_load_user_avatar.bl_idname,
             text="Load User Avatar",
@@ -57,36 +38,38 @@ class VORTEXLOADER_PT_avatar_downloader(bpy.types.Panel):
         )
 
 
-# ---------------------------------------------------------------------------
-# Registration
-# ---------------------------------------------------------------------------
-
 classes = (
     VORTEXLOADER_OT_load_user_avatar,
     VORTEXLOADER_PT_avatar_downloader,
 )
 
 
-def register():
-    try:
-        # for cls in classes: # i think auto_load does that automatically for me right?
-        #    bpy.utils.register_class(cls)
+def menu_func_import(self, context):
+    self.layout.operator(
+        IMPORT_OT_vortex_json.bl_idname,
+        text="Vortex Place (.json, .vrtx)",
+    )
 
-        bpy.types.Scene.vortex_user_id = bpy.props.IntProperty(
-            name="User Id",
-            description="Vortex User ID",
-            default=95964,
-            min=1,
-        )
-    finally:
-        pass
+
+def menu_func_export(self, context):
+    self.layout.operator(
+        EXPORT_OT_vortex_json.bl_idname,
+        text="Vortex Place (.json, .vrtx)",
+    )
+
+
+def register():
+    bpy.types.Scene.vortex_user_id = bpy.props.IntProperty(
+        name="User ID",
+        description="Vortex User ID",
+        default=95964,
+        min=1,
+    )
+    bpy.types.TOPBAR_MT_file_import.append(menu_func_import)
+    bpy.types.TOPBAR_MT_file_export.append(menu_func_export)
 
 
 def unregister():
-    try:
-        del bpy.types.Scene.vortex_user_id
-
-        # for cls in reversed(classes):
-        #    bpy.utils.unregister_class(cls)
-    finally:
-        pass
+    del bpy.types.Scene.vortex_user_id
+    bpy.types.TOPBAR_MT_file_import.remove(menu_func_import)
+    bpy.types.TOPBAR_MT_file_export.remove(menu_func_export)

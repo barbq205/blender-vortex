@@ -1,24 +1,21 @@
-
 bl_info = {
     "name": "Vortex Loader",
-    "blender": (5, 2, 0),
-    "version": (0, 0, 1),
-    "category": "Object",
+    "author": "barbq",
+    "version": (0, 0, 2),
+    "blender": (3, 6, 0),
+    "location": "File > Import/Export and 3D View > Sidebar > Vortex Loader",
+    "description": "Import and export Vortex places and download user avatars",
+    "category": "Import-Export",
 }
 
 from . import auto_load
 
-try:
-    auto_load.init()
+auto_load.init()
 
-    def register():
-        auto_load.register()
 
-    def unregister():
-        auto_load.unregister()
+def register():
+    auto_load.register()
 
-    if __name__ == "__main__":
-        print("__init__.py was executed directly")
 
-except Exception as e:
-    print(f"Error auto_load {__name__}: {e}")
+def unregister():
+    auto_load.unregister()
