@@ -14,8 +14,10 @@ Targets Blender 5.2+  (Tested only on Windows)
  - - (It directly downloads textures and meshes from [playvortex.io](https://playvortex.io))
 ![Avatar Downloader showcase](github/avatar_showcase.gif)
 
-- Import Vortex Json place file.
-- Export Vortex Json place file. (It assumes all objects are scaled cubes.)
+- Import Vortex JSON or VRTX place files.
+- Export Vortex JSON or VRTX place files.
+- Import and export Vortex groups using Empty objects.
+- Configure ORM Base Color, Roughness, and Metallic textures.
 
 ## Installation:
 
@@ -25,21 +27,7 @@ Targets Blender 5.2+  (Tested only on Windows)
 
 ## How to use:
 
-Export is kinda unintuitive, FIRST SELECT EVERYTHING BEFORE CLICKING EXPORT
-
 Everything else can be figured out easily.
-
-## TODO
-
-- Groups are not suppported.
-- Add `.vrtx` project file support.
-- Materials ORM textures are set up wrong. I don't know real names of the textures.
-- Imported parts UV scale is wrong.
-- Import/Exports are incomplete and inacurate.
-- Import/Exports are extremely slow.
-- The code is rushed shit.
-- Clean up the code.
-- I don't know how to make blender extensions. Idk how this one works.
 
 ![Dancing Vortex character](github/california_gurls.gif)
 
